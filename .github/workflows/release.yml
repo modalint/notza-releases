@@ -1,0 +1,146 @@
+name: Release
+
+# Lives in the public repository modalint/notza-releases as .github/workflows/release.yml.
+# It builds Notza from the private source repository and publishes the installers and the
+# update manifest as a GitHub release there, which is where installed apps look for updates.
+#
+# To ship a version: raise "version" in src-tauri/tauri.conf.json, push, then run this
+# workflow. A version that was already released is refused.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch or tag of the source to build
+        default: main
+      notes:
+        description: What changed (shown on the release page and in the app)
+        default: ""
+      publish:
+        description: Publish a release (untick for a test build)
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows
+            os: windows-latest
+            args: --bundles nsis
+          - name: mac-apple-silicon
+            os: macos-latest
+            target: aarch64-apple-darwin
+            args: --target aarch64-apple-darwin --bundles app,dmg
+          - name: mac-intel
+            os: macos-latest
+            target: x86_64-apple-darwin
+            args: --target x86_64-apple-darwin --bundles app,dmg
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: modalint/notza
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Add Rust target
+        if: matrix.target
+        run: rustup target add ${{ matrix.target }}
+
+      - name: Install dependencies
+        run: npm ci
+
+      # The signing key makes the build emit a .sig file next to each update package.
+      - name: Build
+        run: npx tauri build ${{ matrix.args }}
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+
+      # Names without a version, so ".../releases/latest/download/<name>" always works.
+      - name: Collect files under stable names
+        shell: bash
+        run: |
+          mkdir out
+          node -p "require('./src-tauri/tauri.conf.json').version" > out/version.txt
+          if [ "${{ matrix.name }}" = windows ]; then
+            bundle=src-tauri/target/release/bundle/nsis
+            cp $bundle/*-setup.exe out/Notza-windows-setup.exe
+            cp $bundle/*-setup.exe.sig out/Notza-windows-setup.exe.sig
+          else
+            bundle=src-tauri/target/${{ matrix.target }}/release/bundle
+            cp $bundle/dmg/*.dmg out/Notza-${{ matrix.name }}.dmg
+            cp $bundle/macos/*.app.tar.gz out/Notza-${{ matrix.name }}.app.tar.gz
+            cp $bundle/macos/*.app.tar.gz.sig out/Notza-${{ matrix.name }}.app.tar.gz.sig
+          fi
+          ls -l out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: notza-${{ matrix.name }}
+          path: out/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: inputs.publish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      # latest.json is what an installed app reads: the newest version, and for each
+      # platform the package to download and the signature it must carry.
+      - name: Write the update manifest
+        env:
+          NOTES: ${{ inputs.notes }}
+        run: |
+          cd dist
+          version=$(cat version.txt)
+          base="https://github.com/${GITHUB_REPOSITORY}/releases/download/v${version}"
+          jq -n \
+            --arg version "$version" \
+            --arg notes "$NOTES" \
+            --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --arg base "$base" \
+            --rawfile windows Notza-windows-setup.exe.sig \
+            --rawfile arm Notza-mac-apple-silicon.app.tar.gz.sig \
+            --rawfile intel Notza-mac-intel.app.tar.gz.sig \
+            'def trim: sub("\\s+$"; "");
+             {
+               version: $version,
+               notes: $notes,
+               pub_date: $date,
+               platforms: {
+                 "windows-x86_64": { signature: ($windows | trim), url: "\($base)/Notza-windows-setup.exe" },
+                 "darwin-aarch64": { signature: ($arm | trim), url: "\($base)/Notza-mac-apple-silicon.app.tar.gz" },
+                 "darwin-x86_64": { signature: ($intel | trim), url: "\($base)/Notza-mac-intel.app.tar.gz" }
+               }
+             }' > latest.json
+          cat latest.json
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTES: ${{ inputs.notes }}
+        run: |
+          gh release create "v$VERSION" \
+            dist/Notza-*.exe dist/Notza-*.dmg dist/Notza-*.app.tar.gz dist/latest.json \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Notza $VERSION" \
+            --notes "$NOTES" \
+            --latest
